@@ -158,3 +158,31 @@ def test_public_api():
     )
     for name in lte_pro_access.__all__:
         assert hasattr(lte_pro_access, name)
+
+
+def test_service_logging_silences_httpx_but_keeps_app_info(monkeypatch, config_path):
+    import logging
+    import sys
+
+    names = ("httpx", "httpcore", "lte_pro_access", "pyunifiapi", "asyncssh")
+    saved = {name: logging.getLogger(name).level for name in names}
+    root_level = logging.getLogger().level
+    try:
+        for name in names:
+            logging.getLogger(name).setLevel(logging.NOTSET)
+        logging.getLogger().setLevel(logging.INFO)
+        monkeypatch.setattr(sys, "argv", ["lte_pro_access", "--config", str(config_path)])
+
+        async def fake_amain(path):
+            return None
+
+        monkeypatch.setattr(main_mod, "amain", fake_amain)
+        main_mod.main()
+        assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+        assert logging.getLogger("httpcore").getEffectiveLevel() >= logging.WARNING
+        for name in ("lte_pro_access", "pyunifiapi", "asyncssh"):
+            assert logging.getLogger(name).getEffectiveLevel() == logging.INFO
+    finally:
+        for name, level in saved.items():
+            logging.getLogger(name).setLevel(level)
+        logging.getLogger().setLevel(root_level)

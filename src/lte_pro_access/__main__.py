@@ -8,6 +8,8 @@ from lte_pro_access.service import create_supervisor, require_pyunifiapi
 from lte_pro_access.socat_fetch import SocatFetchError, fetch_socat
 from lte_pro_access.supervisor import TICK_TIMEOUT_SECONDS, run_forever
 
+QUIET_LOGGERS = ("httpx", "httpcore")
+
 
 async def amain(config_path: Path) -> None:
     try:
@@ -51,6 +53,8 @@ def main() -> None:
     if args.config is None:
         parser.error("--config is required unless a command is given")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    for noisy in QUIET_LOGGERS:
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     try:
         asyncio.run(amain(args.config))
     except KeyboardInterrupt:
