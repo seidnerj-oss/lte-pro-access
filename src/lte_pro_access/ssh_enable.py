@@ -14,8 +14,8 @@ class EnableResult(Protocol):
 async def enable_ssh_via_unifi(cfg: Config) -> EnableResult:
     """Production enable_ssh: asks the UniFi controller (pyunifiapi, WebRTC) to start dropbear on the device.
 
-    pyunifiapi is imported lazily because it is not installable yet: v0.2.0 is tagged on GitHub but its PyPI
-    publish failed, so it is not a dependency. A `device_id` key in cfg.unifi selects a cloud controller;
+    pyunifiapi is imported lazily because it is not a declared dependency: it is not on PyPI and is installed
+    from a GitHub tag (see the README). A `device_id` key in cfg.unifi selects a cloud controller;
     otherwise it is a local one.
     """
     from pyunifiapi import CloudConfig, ControllerConfig, enable_ssh
