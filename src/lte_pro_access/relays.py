@@ -15,10 +15,14 @@ def lte_qmi_relay_cmd(cfg: Config) -> str:
 
 
 def lte_at_relay_cmd(cfg: Config, at_relay: AtRelayConfig) -> str:
+    # `nonblock` on the device: socat polls the tty and then reads it, so if another process on the device drains the
+    # bytes in between, a blocking read() would sleep until the modem speaks again, which -T cannot interrupt (it is
+    # checked only around poll()), and max-children=1 would then refuse every later client. Non-blocking, that read
+    # returns EAGAIN, socat treats it as an error and the child exits, freeing the slot.
     return (
         f"{LTE_SOCAT} -T {at_relay.idle_seconds} "
         f"TCP-LISTEN:{at_relay.port},reuseaddr,fork,max-children=1,range={cfg.pi_address}/32 "
-        f"OPEN:{at_relay.device},raw,echo=0"
+        f"OPEN:{at_relay.device},raw,echo=0,nonblock"
     )
 
 

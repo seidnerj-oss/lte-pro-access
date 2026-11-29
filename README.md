@@ -14,7 +14,7 @@ The device relays accept connections only from `pi_address`.
 ## Ports and footprint
 
 - Device `qmi_port` (18222): TCP relay to the QMI proxy, listens on the LTE device, `pi_address` only.
-- Device `at_relay.port` (18223), only when `at_relay` is set: TCP relay to `at_relay.device` (`/dev/ttyUSB2`), one client at a time, idle timeout `at_relay.idle_seconds`, `pi_address` only.
+- Device `at_relay.port` (18223), only when `at_relay` is set: TCP relay to `at_relay.device` (`/dev/ttyUSB2`), one client at a time, idle timeout `at_relay.idle_seconds`, `pi_address` only. The device is opened `nonblock`, so if another process on the device reads the same tty and takes the bytes the relay was about to read, the relay's session ends with `Resource temporarily unavailable` instead of hanging (a hung session would block every later client). Do not read the AT tty directly on the device while the relay runs; send AT commands through the relay instead.
 - Pi: an abstract Unix socket `qmi-proxy` (no TCP port), fed by the Pi-side relay to `lte_host:qmi_port`. The relay's TCP leg uses keepalive (`keepidle=30,keepintvl=10,keepcnt=3`), so a leg left half-open by an LTE reboot errors within about a minute and the client reconnects.
 - SSH to the device is enabled on demand through the UniFi controller. The service does not own or change its port.
 

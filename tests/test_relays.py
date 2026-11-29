@@ -32,7 +32,7 @@ def cfg(tmp_path: Path) -> Config:
 def test_at_relay_cmd(cfg):
     assert lte_at_relay_cmd(cfg, cfg.at_relay) == (
         "/tmp/socat -T 60 TCP-LISTEN:18223,reuseaddr,fork,max-children=1,range=192.168.1.10/32 "
-        "OPEN:/dev/ttyUSB2,raw,echo=0"
+        "OPEN:/dev/ttyUSB2,raw,echo=0,nonblock"
     )
 
 
@@ -72,5 +72,5 @@ def test_at_relay_cmd_uses_the_given_at_relay(cfg):
     other = AtRelayConfig(port=19000, device="/dev/ttyUSB3", idle_seconds=5)
     assert lte_at_relay_cmd(cfg, other) == (
         "/tmp/socat -T 5 TCP-LISTEN:19000,reuseaddr,fork,max-children=1,range=192.168.1.10/32 "
-        "OPEN:/dev/ttyUSB3,raw,echo=0"
+        "OPEN:/dev/ttyUSB3,raw,echo=0,nonblock"
     )
