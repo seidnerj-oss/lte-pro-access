@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from lte_pro_access import at_watchdog
 from lte_pro_access.config import Config, load_config
 from lte_pro_access.device import HostKeyChanged, SshRefused
 from lte_pro_access.relays import LTE_SOCAT, lte_at_relay_cmd, lte_qmi_relay_cmd, pi_qmi_relay_argv
@@ -45,6 +46,20 @@ def cfg(tmp_path: Path) -> Config:
     return load_config(path)
 
 
+LISTENER_PID = 100
+UPTIME_SECONDS = 10_000.0
+
+
+def proc_stat(pid: int, comm: str, ppid: int, starttime: int) -> str:
+    """A /proc/<pid>/stat line: fields 1-2 are pid and (comm), 4 is ppid, 22 is starttime."""
+    fields = [str(pid), f"({comm})", "S", str(ppid)] + ["0"] * 17 + [str(starttime)] + ["0"] * 30
+    return " ".join(fields)
+
+
+def started_seconds_ago(age: float) -> int:
+    return int((UPTIME_SECONDS - age) * at_watchdog.USER_HZ)
+
+
 def netstat_output(ports: set[int]) -> str:
     lines = [
         "Active Internet connections (only servers)",
@@ -70,6 +85,10 @@ class FakeDevice:
         self.uploads = 0
         self.host_key_changed = False
         self.hang = False
+        # pid -> (comm, ppid, starttime) of the processes matching the AT relay's listen address.
+        self.at_procs: dict[int, tuple[str, int, int]] = {LISTENER_PID: ("socat", 1, started_seconds_ago(5000))}
+        self.syscalls: dict[int, str] = {}
+        self.killed: list[int] = []
 
     def allow_host_key_change(self) -> None:
         self.events.append("allow-host-key-change")
@@ -101,6 +120,17 @@ class FakeDevice:
             return ""
         if cmd.startswith("killall "):
             return "killed\n"
+        if self.cfg.at_relay is not None and cmd == at_watchdog.snapshot_cmd(self.cfg.at_relay):
+            lines = [f"stat {proc_stat(pid, *proc)}" for pid, proc in self.at_procs.items()]
+            return "\n".join([*lines, f"uptime {UPTIME_SECONDS} 1234.00"]) + "\n"
+        for pid, (_, ppid, starttime) in list(self.at_procs.items()):
+            child = at_watchdog.RelayChild(pid=pid, ppid=ppid, starttime=starttime, age_seconds=0)
+            if cmd == at_watchdog.inspect_cmd(child):
+                return f"matched\nsyscall {self.syscalls.get(pid, '')}\n"
+            if cmd == at_watchdog.kill_cmd(child):
+                del self.at_procs[pid]
+                self.killed.append(pid)
+                return "killed\n"
         raise AssertionError(f"unexpected device command: {cmd}")
 
     async def upload_socat(self) -> None:
@@ -233,8 +263,9 @@ async def test_probe_never_connects_to_at_port(cfg, connect_guard):
     sup, _, _ = make(cfg, device)
     await sup.tick()
     await sup.tick()
-    assert all(c.startswith(("netstat", "sha256sum", "nohup ")) for c in device.commands)
-    assert not any(str(cfg.at_relay.port) in c for c in device.commands if not c.startswith("nohup "))
+    snapshot = at_watchdog.snapshot_cmd(cfg.at_relay)
+    assert all(c.startswith(("netstat", "sha256sum", "nohup ")) or c == snapshot for c in device.commands)
+    assert not any(str(cfg.at_relay.port) in c for c in device.commands if not c.startswith("nohup ") and c != snapshot)
     assert connect_guard.at_port_attempts(cfg.at_relay.port) == []
     assert connect_guard.attempts == []
 
@@ -443,7 +474,7 @@ async def test_lte_relay_that_is_still_not_listening_after_start_is_reported(cfg
     assert len(warnings) == 1
     assert "failed-qmi-relay" in warnings[0]
     assert str(cfg.qmi_port) in warnings[0]
-    assert device.commands[-1] == "netstat -tnl"
+    assert device.commands[-2:] == ["netstat -tnl", at_watchdog.snapshot_cmd(cfg.at_relay)]
 
 
 async def test_lte_relays_are_reprobed_once_after_starting_both(cfg):
@@ -660,3 +691,77 @@ async def test_a_timed_out_tick_releases_the_lock(cfg):
     device.hang = False
     assert (await asyncio.wait_for(sup.tick(), 5)).relays_up
     assert await asyncio.wait_for(sup.run_on_device("killall socat"), 5) == "killed\n"
+
+
+async def test_watchdog_kills_only_a_stuck_child_of_the_at_listener(cfg, caplog):
+    device = healthy_device(cfg)
+    device.at_procs[201] = ("socat", LISTENER_PID, started_seconds_ago(cfg.at_relay.max_child_seconds + 60))
+    device.at_procs[202] = ("socat", LISTENER_PID, started_seconds_ago(5))
+    device.syscalls[201] = "4003 0x5 0x7fff 0x2000 0x0 0x0 0x0 0x7ffe 0x77"
+    sup, _, _ = make(cfg, device)
+    with caplog.at_level(logging.INFO, logger="lte_pro_access"):
+        result = await sup.tick()
+    assert result.actions == ["started-pi-relay", "killed-at-relay-child"]
+    assert result.relays_up
+    assert device.killed == [201]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "pid 201" in warnings[0] and "240 s old" in warnings[0] and "syscall: 4003 0x5" in warnings[0]
+    assert warnings[1] == "killed AT relay child pid 201, 240 s old"
+    assert (await sup.tick()).actions == []
+
+
+async def test_watchdog_never_kills_the_listener_or_other_processes(cfg):
+    device = healthy_device(cfg)
+    old = started_seconds_ago(9000)
+    device.at_procs[LISTENER_PID] = ("socat", 1, old)
+    device.at_procs[300] = ("sh", LISTENER_PID, old)
+    device.at_procs[301] = ("socat", 999, old)
+    sup, _, _ = make(cfg, device)
+    assert (await sup.tick()).actions == ["started-pi-relay"]
+    assert device.killed == []
+    assert not any(c.startswith("set -- ") for c in device.commands)
+
+
+async def test_watchdog_leaves_a_child_alone_when_its_pid_was_reused(cfg):
+    device = healthy_device(cfg)
+    device.at_procs[201] = ("socat", LISTENER_PID, started_seconds_ago(1000))
+
+    real_run = device.run
+
+    async def run(cmd: str) -> str:
+        if cmd.startswith("set -- "):
+            device.commands.append(cmd)
+            return ""
+        return await real_run(cmd)
+
+    device.run = run
+    sup, _, _ = make(cfg, device)
+    assert (await sup.tick()).actions == ["started-pi-relay"]
+    assert device.killed == []
+    assert not any(" kill " in c for c in device.commands)
+
+
+async def test_watchdog_logs_unavailable_when_the_syscall_file_is_missing(cfg, caplog):
+    device = healthy_device(cfg)
+    device.at_procs[201] = ("socat", LISTENER_PID, started_seconds_ago(1000))
+    sup, _, _ = make(cfg, device)
+    with caplog.at_level(logging.WARNING, logger="lte_pro_access"):
+        await sup.tick()
+    assert device.killed == [201]
+    assert any("syscall: unavailable" in r.getMessage() for r in caplog.records)
+
+
+async def test_watchdog_does_not_run_when_the_at_relay_was_not_listening(cfg):
+    device = FakeDevice(cfg, listening={cfg.qmi_port}, socat_sha=SOCAT_SHA)
+    device.at_procs[201] = ("socat", LISTENER_PID, started_seconds_ago(1000))
+    sup, _, _ = make(cfg, device)
+    await sup.tick()
+    assert at_watchdog.snapshot_cmd(cfg.at_relay) not in device.commands
+    assert device.killed == []
+
+
+async def test_watchdog_does_not_run_without_an_at_relay(cfg_no_at):
+    device = FakeDevice(cfg_no_at, listening={cfg_no_at.qmi_port}, socat_sha=SOCAT_SHA)
+    sup, _, _ = make(cfg_no_at, device)
+    await sup.tick()
+    assert device.commands == ["netstat -tnl", f"sha256sum {LTE_SOCAT} 2>/dev/null"]

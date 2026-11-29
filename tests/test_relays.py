@@ -16,7 +16,7 @@ SAMPLE = {
     "socat_device_binary": "/opt/lte/socat-mips",
     "socat_pi_binary": "/usr/bin/socat",
     "qmi_port": 18222,
-    "at_relay": {"port": 18223, "device": "/dev/ttyUSB2", "idle_seconds": 60},
+    "at_relay": {"port": 18223, "device": "/dev/ttyUSB2", "idle_seconds": 60, "max_child_seconds": 180},
     "check_interval_seconds": 30,
     "unifi": {"host": "unifi.local"},
 }
@@ -56,7 +56,7 @@ def test_load_config_types(cfg):
     assert cfg.socat_device_binary == Path("/opt/lte/socat-mips")
     assert cfg.socat_pi_binary == Path("/usr/bin/socat")
     assert cfg.unifi == {"host": "unifi.local"}
-    assert cfg.at_relay == AtRelayConfig(port=18223, device="/dev/ttyUSB2", idle_seconds=60)
+    assert cfg.at_relay == AtRelayConfig(port=18223, device="/dev/ttyUSB2", idle_seconds=60, max_child_seconds=180)
 
 
 @pytest.mark.parametrize("key", sorted(SAMPLE))
@@ -69,7 +69,7 @@ def test_load_config_rejects_missing_key(tmp_path, key):
 
 
 def test_at_relay_cmd_uses_the_given_at_relay(cfg):
-    other = AtRelayConfig(port=19000, device="/dev/ttyUSB3", idle_seconds=5)
+    other = AtRelayConfig(port=19000, device="/dev/ttyUSB3", idle_seconds=5, max_child_seconds=30)
     assert lte_at_relay_cmd(cfg, other) == (
         "/tmp/socat -T 5 TCP-LISTEN:19000,reuseaddr,fork,max-children=1,range=192.168.1.10/32 "
         "OPEN:/dev/ttyUSB3,raw,echo=0,nonblock"

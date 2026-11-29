@@ -10,6 +10,15 @@ class AtRelayConfig:
     port: int
     device: str
     idle_seconds: int
+    # A relay child (one client session) still alive after this many seconds is killed by the supervisor's watchdog.
+    max_child_seconds: int
+
+    def __post_init__(self) -> None:
+        if self.max_child_seconds <= self.idle_seconds:
+            raise ValueError(
+                f"at_relay max_child_seconds ({self.max_child_seconds}) must be greater than idle_seconds "
+                f"({self.idle_seconds}): a session the idle timeout would still allow must not be killed as stuck"
+            )
 
 
 @dataclass(frozen=True)
@@ -41,7 +50,7 @@ _PATH_FIELDS = {"ssh_key_path", "state_dir", "socat_device_binary", "socat_pi_bi
 _STR_FIELDS = {"lte_host", "lte_mac", "pi_address", "ssh_user"} | _PATH_FIELDS
 _INT_FIELDS = {"qmi_port", "check_interval_seconds"}
 _AT_RELAY_STR_FIELDS = {"device"}
-_AT_RELAY_INT_FIELDS = {"port", "idle_seconds"}
+_AT_RELAY_INT_FIELDS = {"port", "idle_seconds", "max_child_seconds"}
 
 
 def _check_keys(where: str, data: dict, names: list[str]) -> None:

@@ -11,7 +11,8 @@
   "at_relay": {
     "port": 18223,
     "device": "/dev/ttyUSB2",
-    "idle_seconds": 60
+    "idle_seconds": 60,
+    "max_child_seconds": 180
   },
   "check_interval_seconds": 30,
   "unifi": {

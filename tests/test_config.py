@@ -85,7 +85,7 @@ def test_rejects_non_object_at_relay(tmp_path, bad):
         load_config(_write(tmp_path, {**SAMPLE, "at_relay": bad}))
 
 
-@pytest.mark.parametrize("key", ["port", "device", "idle_seconds"])
+@pytest.mark.parametrize("key", ["port", "device", "idle_seconds", "max_child_seconds"])
 def test_at_relay_keys_are_required(tmp_path, key):
     at_relay = {k: v for k, v in SAMPLE["at_relay"].items() if k != key}
     with pytest.raises(ValueError, match=f"at_relay is missing required keys: {key}"):
@@ -97,11 +97,18 @@ def test_rejects_unknown_at_relay_key(tmp_path):
         load_config(_write(tmp_path, {**SAMPLE, "at_relay": {**SAMPLE["at_relay"], "prot": 1}}))
 
 
-@pytest.mark.parametrize("key", ["port", "idle_seconds"])
+@pytest.mark.parametrize("key", ["port", "idle_seconds", "max_child_seconds"])
 @pytest.mark.parametrize("bad", ["18223", 1.5, True, None])
 def test_rejects_wrong_type_for_at_relay_int_fields(tmp_path, key, bad):
     with pytest.raises(ValueError, match=f"at_relay: key {key} must be an integer"):
         load_config(_write(tmp_path, {**SAMPLE, "at_relay": {**SAMPLE["at_relay"], key: bad}}))
+
+
+@pytest.mark.parametrize("max_child_seconds", [60, 10])
+def test_rejects_max_child_seconds_not_above_idle_seconds(tmp_path, max_child_seconds):
+    at_relay = {**SAMPLE["at_relay"], "idle_seconds": 60, "max_child_seconds": max_child_seconds}
+    with pytest.raises(ValueError, match="max_child_seconds .* must be greater than idle_seconds"):
+        load_config(_write(tmp_path, {**SAMPLE, "at_relay": at_relay}))
 
 
 def test_rejects_wrong_type_for_at_relay_device(tmp_path):

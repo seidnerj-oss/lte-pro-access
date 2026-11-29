@@ -5,7 +5,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-from lte_pro_access.config import Config
+from lte_pro_access import at_watchdog
+from lte_pro_access.config import AtRelayConfig, Config
 from lte_pro_access.device import Device, SshRefused
 from lte_pro_access.relays import LTE_SOCAT, lte_at_relay_cmd, lte_qmi_relay_cmd, pi_qmi_relay_argv
 from lte_pro_access.ssh_enable import EnableResult
@@ -23,6 +24,7 @@ STARTED_PI_RELAY = "started-pi-relay"
 FAILED_QMI_RELAY = "failed-qmi-relay"
 FAILED_AT_RELAY = "failed-at-relay"
 FAILED_PI_RELAY = "failed-pi-relay"
+KILLED_AT_RELAY_CHILD = "killed-at-relay-child"
 
 
 class LocalProcess(Protocol):
@@ -126,6 +128,9 @@ class Supervisor:
             listening = await self._probe(record)
             await self._ensure_socat(record)
             lte_relays_up = await self._ensure_lte_relays(listening, record, fail)
+            at_relay = self._cfg.at_relay
+            if at_relay is not None and at_relay.port in listening:
+                await self._kill_stuck_at_children(at_relay, record)
         except BaseException:
             self._last_result = None
             raise
@@ -193,6 +198,26 @@ class Supervisor:
             if port not in now_listening:
                 fail(failed_action, f"port {port} is still not listening on the device after starting its relay")
         return all(port in now_listening for port, _, _, _ in relays)
+
+    async def _kill_stuck_at_children(self, at_relay: AtRelayConfig, record: Callable[[str], None]) -> None:
+        """Kills every child of the AT relay listener older than `at_relay.max_child_seconds`. Each child is
+        re-identified by parent and start time right before it is touched, so a reused pid is left alone."""
+        snapshot = await self._device.run(at_watchdog.snapshot_cmd(at_relay))
+        for child in at_watchdog.stuck_children(snapshot, at_relay.max_child_seconds):
+            same, syscall = at_watchdog.parse_inspect(await self._device.run(at_watchdog.inspect_cmd(child)))
+            if not same:
+                continue
+            logger.warning(
+                "AT relay child pid %d (listener pid %d) is %.0f s old, over max_child_seconds %d; syscall: %s",
+                child.pid,
+                child.ppid,
+                child.age_seconds,
+                at_relay.max_child_seconds,
+                syscall,
+            )
+            if at_watchdog.was_killed(await self._device.run(at_watchdog.kill_cmd(child))):
+                record(KILLED_AT_RELAY_CHILD)
+                logger.warning("killed AT relay child pid %d, %.0f s old", child.pid, child.age_seconds)
 
 
 async def run_forever(
