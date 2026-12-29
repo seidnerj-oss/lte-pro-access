@@ -18,7 +18,6 @@ CONNECT_TIMEOUT_SECONDS = 10
 COMMAND_TIMEOUT_SECONDS = 20
 UPLOAD_TIMEOUT_SECONDS = 60
 CLEANUP_TIMEOUT_SECONDS = 10
-HOST_KEY_CHANGE_ATTEMPTS = 2
 HOST_KEY_PIN_FILENAME = "lte_host_key.pub"
 UPLOAD_DIR_TEMPLATE = "/tmp/socat-upload.XXXXXX"
 _UPLOAD_DIR_PATTERN = re.compile(r"/tmp/socat-upload\.[A-Za-z0-9]+")
@@ -52,18 +51,19 @@ class AsyncSshDevice:
     connection. A different key is accepted only once, on the first connection that reaches key
     verification after `allow_host_key_change()`, which the supervisor calls only when the authenticated
     UniFi controller channel confirmed that it started dropbear (that is a reboot; a TCP refusal alone is
-    spoofable). The allowance covers at most `HOST_KEY_CHANGE_ATTEMPTS` connection attempts, so a slow sshd
-    start does not lock the pin in but a stale allowance cannot linger. Every re-pin is logged at WARNING
-    with both fingerprints. Any other change is refused before a single command runs.
+    spoofable). Connection attempts that fail or are cancelled before that do not use the allowance up:
+    otherwise a slow sshd start or a timed-out tick would leave the outdated pin enforced forever. Every
+    re-pin is logged at WARNING with both fingerprints. Any other change is refused before a single command
+    runs.
     """
 
     def __init__(self, cfg: Config) -> None:
         self._cfg = cfg
-        self._allow_attempts = 0
+        self._host_key_change_allowed = False
         self._pin_path = cfg.state_dir / HOST_KEY_PIN_FILENAME
 
     def allow_host_key_change(self) -> None:
-        self._allow_attempts = HOST_KEY_CHANGE_ATTEMPTS
+        self._host_key_change_allowed = True
 
     def _load_pin(self) -> asyncssh.SSHKey | None:
         try:
@@ -93,11 +93,10 @@ class AsyncSshDevice:
         if key is None:
             raise self._refuse("no host key presented")
         if pinned is not None and key.public_data == pinned.public_data:
-            self._allow_attempts = 0
+            self._host_key_change_allowed = False
             return
         if enforced:
             raise self._refuse("not the pinned key")
-        self._allow_attempts = 0
         if pinned is not None:
             logger.warning(
                 "re-pinning SSH host key of %s after the controller confirmed dropbear was started: old %s, new %s",
@@ -106,12 +105,12 @@ class AsyncSshDevice:
                 key.get_fingerprint("sha256"),
             )
         self._store_pin(key)
+        self._host_key_change_allowed = False
 
     @contextlib.asynccontextmanager
     async def _session(self) -> AsyncIterator[Any]:
         pinned = self._load_pin()
-        enforced = pinned is not None and self._allow_attempts == 0
-        self._allow_attempts = max(self._allow_attempts - 1, 0)
+        enforced = pinned is not None and not self._host_key_change_allowed
         known_hosts = ([pinned], [], []) if enforced else None
         try:
             async with asyncssh.connect(
@@ -126,7 +125,6 @@ class AsyncSshDevice:
         except ConnectionRefusedError as exc:
             raise SshRefused(str(exc)) from exc
         except asyncssh.HostKeyNotVerifiable as exc:
-            self._allow_attempts = 0
             raise self._refuse(str(exc)) from exc
 
     async def run(self, cmd: str) -> str:

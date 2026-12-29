@@ -6,12 +6,15 @@ import logging
 import socket
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
+import asyncssh
 import pytest
 
+import lte_pro_access.supervisor as supervisor_mod
 from lte_pro_access import at_watchdog
 from lte_pro_access.config import Config, load_config
-from lte_pro_access.device import HostKeyChanged, SshRefused
+from lte_pro_access.device import AsyncSshDevice, HostKeyChanged, SshRefused
 from lte_pro_access.relays import LTE_SOCAT, lte_at_relay_cmd, lte_qmi_relay_cmd, pi_qmi_relay_argv
 from lte_pro_access.supervisor import (
     RELAY_SETTLE_SECONDS,
@@ -765,3 +768,181 @@ async def test_watchdog_does_not_run_without_an_at_relay(cfg_no_at):
     sup, _, _ = make(cfg_no_at, device)
     await sup.tick()
     assert device.commands == ["netstat -tnl", f"sha256sum {LTE_SOCAT} 2>/dev/null"]
+
+
+class ScriptedSsh:
+    """Stands in for asyncssh.connect in front of a healthy device: "up" connects, "refused" is a TCP refusal and
+    "hangs" never completes the connection."""
+
+    def __init__(self, device: FakeDevice) -> None:
+        self.device = device
+        self.mode = "up"
+        self.reboot()
+
+    def reboot(self) -> None:
+        self.key = asyncssh.generate_private_key("ssh-ed25519").convert_to_public()
+
+    def __call__(self, host: str, *, known_hosts, **kwargs) -> "ScriptedSsh":
+        if self.mode == "refused":
+            raise ConnectionRefusedError("refused")
+        self.known_hosts = known_hosts
+        return self
+
+    async def __aenter__(self) -> "ScriptedSsh":
+        if self.mode == "hangs":
+            await asyncio.Event().wait()
+        if self.known_hosts is not None and self.key.public_data not in [k.public_data for k in self.known_hosts[0]]:
+            raise asyncssh.HostKeyNotVerifiable("Host key is not trusted")
+        return self
+
+    async def __aexit__(self, *exc) -> bool:
+        return False
+
+    def get_server_host_key(self) -> asyncssh.SSHKey:
+        return self.key
+
+    async def run(self, cmd: str, **kwargs) -> SimpleNamespace:
+        return SimpleNamespace(stdout=await self.device.run(cmd))
+
+
+class GatedEnableSsh(FakeEnableSsh):
+    """An enable_ssh that runs until `release` is set."""
+
+    def __init__(self, events: list[str] | None = None, *, dropbear_started: bool = True) -> None:
+        super().__init__(events, dropbear_started=dropbear_started)
+        self.release = asyncio.Event()
+        self.cancelled = False
+
+    async def __call__(self, cfg: Config) -> FakeEnableResult:
+        result = await super().__call__(cfg)
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return result
+
+
+async def interrupted_tick(sup: Supervisor) -> None:
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(sup.tick(), 0.05)
+
+
+@pytest.fixture
+def ssh(cfg, monkeypatch) -> ScriptedSsh:
+    ssh = ScriptedSsh(healthy_device(cfg))
+    monkeypatch.setattr(asyncssh, "connect", ssh)
+    return ssh
+
+
+async def test_recovery_finishes_after_ticks_interrupted_before_the_new_key_was_pinned(cfg, ssh):
+    sup, enable, _ = make(cfg, AsyncSshDevice(cfg))
+    await sup.tick()
+    ssh.reboot()
+    ssh.mode = "refused"
+    real_enable = sup._enable_ssh
+
+    async def enable_then_hang(cfg):
+        result = await real_enable(cfg)
+        ssh.mode = "hangs"
+        return result
+
+    sup._enable_ssh = enable_then_hang
+    for _ in range(3):
+        await interrupted_tick(sup)
+    ssh.mode = "up"
+    assert (await sup.tick()).relays_up
+    assert len(enable.calls) == 1
+    ssh.reboot()
+    with pytest.raises(HostKeyChanged):
+        await sup.tick()
+
+
+async def test_recovery_finishes_after_a_tick_interrupted_while_enabling_ssh(cfg, ssh):
+    enable = GatedEnableSsh()
+    sup = Supervisor(cfg, AsyncSshDevice(cfg), enable, FakeSpawner(), FakeSleep())
+    await sup.tick()
+    ssh.reboot()
+    ssh.mode = "refused"
+    await interrupted_tick(sup)
+    ssh.mode = "up"
+    await interrupted_tick(sup)
+    enable.release.set()
+    result = await sup.tick()
+    assert result == TickResult(actions=["enabled-ssh"], relays_up=True)
+    assert len(enable.calls) == 1
+
+
+async def test_enabling_ssh_that_completes_between_ticks_still_allows_the_new_key(cfg, ssh):
+    enable = GatedEnableSsh()
+    sup = Supervisor(cfg, AsyncSshDevice(cfg), enable, FakeSpawner(), FakeSleep())
+    await sup.tick()
+    ssh.reboot()
+    ssh.mode = "refused"
+    await interrupted_tick(sup)
+    enable.release.set()
+    await asyncio.sleep(0.01)
+    ssh.mode = "up"
+    assert (await sup.tick()).relays_up
+    assert len(enable.calls) == 1
+
+
+async def test_interrupted_enabling_does_not_allow_a_new_key_when_dropbear_was_already_running(cfg, ssh):
+    enable = GatedEnableSsh(dropbear_started=False)
+    sup = Supervisor(cfg, AsyncSshDevice(cfg), enable, FakeSpawner(), FakeSleep())
+    await sup.tick()
+    ssh.reboot()
+    ssh.mode = "refused"
+    await interrupted_tick(sup)
+    enable.release.set()
+    ssh.mode = "up"
+    with pytest.raises(HostKeyChanged):
+        await sup.tick()
+
+
+async def test_enabling_ssh_that_hangs_is_abandoned_and_started_again(cfg, monkeypatch):
+    monkeypatch.setattr(supervisor_mod, "ENABLE_SSH_TIMEOUT_SECONDS", 0.05)
+    device = healthy_device(cfg)
+    device.refusals = 2
+    enable = GatedEnableSsh(device.events)
+    sup = Supervisor(cfg, device, enable, FakeSpawner(), FakeSleep())
+    with pytest.raises(TimeoutError):
+        await sup.tick()
+    assert enable.cancelled
+    assert "allow-host-key-change" not in device.events
+    enable.release.set()
+    assert (await sup.tick()).relays_up
+    assert len(enable.calls) == 2
+
+
+async def test_failed_enabling_is_started_again_on_the_next_tick(cfg):
+    device = healthy_device(cfg)
+    device.refusals = 2
+    calls = []
+
+    async def fails_once(cfg):
+        calls.append(cfg)
+        if len(calls) == 1:
+            raise RuntimeError("controller unreachable")
+        return FakeEnableResult(key_added=False, dropbear_started=True)
+
+    sup = Supervisor(cfg, device, fails_once, FakeSpawner(), FakeSleep())
+    with pytest.raises(RuntimeError, match="controller unreachable"):
+        await sup.tick()
+    assert "allow-host-key-change" not in device.events
+    assert (await sup.tick()).relays_up
+    assert len(calls) == 2
+
+
+async def test_close_cancels_enabling_ssh_left_by_an_interrupted_tick(cfg):
+    device = healthy_device(cfg)
+    device.refusals = 1
+    enable = GatedEnableSsh()
+    spawner = FakeSpawner()
+    sup = Supervisor(cfg, device, enable, spawner, FakeSleep())
+    await interrupted_tick(sup)
+    assert not enable.cancelled
+    spawner.procs[0].returncode = 0
+    sup.close()
+    await asyncio.sleep(0.01)
+    assert enable.cancelled
