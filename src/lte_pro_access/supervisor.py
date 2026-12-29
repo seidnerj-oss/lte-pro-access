@@ -14,6 +14,7 @@ from lte_pro_access.ssh_enable import EnableResult
 logger = logging.getLogger("lte_pro_access")
 
 TICK_TIMEOUT_SECONDS = 180
+ENABLE_SSH_TIMEOUT_SECONDS = 300
 RELAY_SETTLE_SECONDS = 1
 
 ENABLED_SSH = "enabled-ssh"
@@ -82,6 +83,7 @@ class Supervisor:
         self._spawn_local = spawn_local
         self._sleep = sleep
         self._pi_relay: LocalProcess | None = None
+        self._enabling: asyncio.Task[None] | None = None
         self._last_result: TickResult | None = None
         self._lock = asyncio.Lock()
 
@@ -138,6 +140,8 @@ class Supervisor:
         return self._last_result
 
     def close(self) -> None:
+        if self._enabling is not None:
+            self._enabling.cancel()
         if self._pi_relay is not None and self._pi_relay.returncode is None:
             self._pi_relay.terminate()
 
@@ -154,19 +158,34 @@ class Supervisor:
         return parse_listening_ports(await self._run_enabling_ssh("netstat -tnl", record))
 
     async def _run_enabling_ssh(self, command: str, record: Callable[[str], None]) -> str:
+        if self._enabling is None:
+            try:
+                return await self._device.run(command)
+            except SshRefused:
+                self._enabling = asyncio.create_task(self._enable())
+        await self._finish_enabling(self._enabling)
+        record(ENABLED_SSH)
+        return await self._device.run(command)
+
+    async def _finish_enabling(self, enabling: asyncio.Task[None]) -> None:
+        """Waits for `enabling`. A cancelled wait (a timed-out tick) leaves it running for the next pass to pick up:
+        if it were cancelled after it started dropbear, the controller's confirmation would be lost and the device's
+        new host key refused forever."""
         try:
-            return await self._device.run(command)
-        except SshRefused:
-            result = await self._enable_ssh(self._cfg)
-            record(ENABLED_SSH)
-            if result.dropbear_started:
-                self._device.allow_host_key_change()
-            else:
-                logger.warning(
-                    "SSH was refused but dropbear was already running on the device (no reboot confirmed by the "
-                    "controller); not allowing an SSH host key change"
-                )
-            return await self._device.run(command)
+            await asyncio.shield(enabling)
+        finally:
+            if enabling.done():
+                self._enabling = None
+
+    async def _enable(self) -> None:
+        result = await asyncio.wait_for(self._enable_ssh(self._cfg), ENABLE_SSH_TIMEOUT_SECONDS)
+        if result.dropbear_started:
+            self._device.allow_host_key_change()
+        else:
+            logger.warning(
+                "SSH was refused but dropbear was already running on the device (no reboot confirmed by the "
+                "controller); not allowing an SSH host key change"
+            )
 
     async def _ensure_socat(self, record: Callable[[str], None]) -> None:
         local_bytes = await asyncio.to_thread(self._cfg.socat_device_binary.read_bytes)

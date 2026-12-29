@@ -116,6 +116,13 @@ class HangingConn(FakeConn):
         await asyncio.Event().wait()
 
 
+class HangingConnect(FakeConn):
+    """A connection attempt that never completes, so no host key is ever verified."""
+
+    async def __aenter__(self):
+        await asyncio.Event().wait()
+
+
 async def test_run_is_bounded_by_a_timeout(cfg, monkeypatch):
     monkeypatch.setattr(device_mod, "COMMAND_TIMEOUT_SECONDS", 0.05)
     patch_connect(monkeypatch, lambda: HangingConn())
@@ -324,7 +331,7 @@ async def test_corrupt_pin_file_fails_closed(cfg, monkeypatch):
     assert conn.runs == []
 
 
-async def test_allowance_expires_after_two_connection_attempts(cfg, monkeypatch):
+async def test_allowance_survives_any_number_of_connections_that_never_verified_a_key(cfg, monkeypatch):
     patch_connect(monkeypatch, lambda: FakeConn())
     device = AsyncSshDevice(cfg)
     await device.run("first")
@@ -334,14 +341,57 @@ async def test_allowance_expires_after_two_connection_attempts(cfg, monkeypatch)
         raise ConnectionRefusedError(errno.ECONNREFUSED, "refused")
 
     monkeypatch.setattr(device_mod.asyncssh, "connect", refused)
-    for _ in range(2):
+    for _ in range(5):
         with pytest.raises(SshRefused):
             await device.run("early")
+    patch_connect(monkeypatch, lambda: HangingConnect())
+    for _ in range(5):
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(device.run("interrupted"), 0.01)
+    new = new_key()
+    patch_connect(monkeypatch, lambda: FakeConn(host_key=new))
+    await device.run("late")
+    assert stored_key(cfg).public_data == new.public_data
     evil = FakeConn(host_key=new_key())
     patch_connect(monkeypatch, lambda: evil)
     with pytest.raises(HostKeyChanged):
-        await device.run("too-late")
+        await device.run("refused")
     assert evil.runs == []
+
+
+async def test_allowance_ends_when_the_pinned_key_is_presented(cfg, monkeypatch):
+    key = new_key()
+    patch_connect(monkeypatch, lambda: FakeConn(host_key=key))
+    device = AsyncSshDevice(cfg)
+    await device.run("first")
+    device.allow_host_key_change()
+    await device.run("same key")
+    evil = FakeConn(host_key=new_key())
+    patch_connect(monkeypatch, lambda: evil)
+    with pytest.raises(HostKeyChanged):
+        await device.run("refused")
+    assert evil.runs == []
+
+
+async def test_allowance_survives_a_failure_to_store_the_new_pin(cfg, monkeypatch):
+    patch_connect(monkeypatch, lambda: FakeConn())
+    device = AsyncSshDevice(cfg)
+    await device.run("first")
+    device.allow_host_key_change()
+    new = new_key()
+    conn = FakeConn(host_key=new)
+    patch_connect(monkeypatch, lambda: conn)
+
+    def disk_full(src, dst):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(device_mod.os, "replace", disk_full)
+        with pytest.raises(OSError, match="disk full"):
+            await device.run("not stored")
+    assert conn.runs == []
+    await device.run("stored")
+    assert stored_key(cfg).public_data == new.public_data
 
 
 async def test_repin_logs_old_and_new_fingerprints_at_warning(cfg, monkeypatch, caplog):
